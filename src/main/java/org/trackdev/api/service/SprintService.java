@@ -19,18 +19,24 @@ import org.trackdev.api.model.MergePatchSprint;
 import org.trackdev.api.query.CriteriaParser;
 import org.trackdev.api.query.GenericSpecificationsBuilder;
 import org.trackdev.api.query.SearchSpecification;
+import org.trackdev.api.query.SpecSearchCriteria;
 import org.trackdev.api.repository.SprintRepository;
 import org.trackdev.api.utils.ErrorConstants;
 
 import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Deque;
 import java.util.List;
+import java.util.Set;
 
 @Service
 public class SprintService extends BaseServiceLong<Sprint, SprintRepository> {
 
     private static final Logger logger = LoggerFactory.getLogger(SprintService.class);
+
+    /** Entity attributes a caller may filter sprint history by. Never add a dotted path here. */
+    static final Set<String> SPRINT_HISTORY_ALLOWED_KEYS = Set.of("typeColumn", "changedAt");
 
     @Autowired
     AccessChecker accessChecker;
@@ -164,15 +170,38 @@ public class SprintService extends BaseServiceLong<Sprint, SprintRepository> {
         Sprint sprint = get(sprintId);
         accessChecker.checkCanViewProject(sprint.getProject(), userId);
         
-        String refinedSearch = "sprint.id:" + sprintId + (search != null ? " and ( " + search + " )" : "");
-        Specification<SprintChange> specification = buildSpecification(refinedSearch);
+        // The sprint scope is a separate predicate, never part of the parsed text, so the
+        // caller's filter can only narrow the result
+        Specification<SprintChange> specification =
+                (root, query, cb) -> cb.equal(root.get("sprint").get("id"), sprintId);
+        if (search != null && !search.isBlank()) {
+            specification = specification.and(buildAllowedSpecification(search));
+        }
         return sprintChangeService.search(specification);
     }
 
-    private <K> Specification<K> buildSpecification(String search) {
-        CriteriaParser parser = new CriteriaParser();
-        GenericSpecificationsBuilder<K> specBuilder = new GenericSpecificationsBuilder<>();
-        return specBuilder.build(parser.parse(search), SearchSpecification::new);
+    /**
+     * Parse a caller-supplied history filter, accepting only {@link #SPRINT_HISTORY_ALLOWED_KEYS}.
+     * SearchSpecification follows any entity path, so other keys could probe unrelated columns.
+     */
+    static Specification<SprintChange> buildAllowedSpecification(String search) {
+        Deque<?> criteria;
+        try {
+            criteria = new CriteriaParser().parse(search);
+        } catch (RuntimeException e) {
+            // The parser fails with a NullPointerException on unbalanced parentheses
+            throw new ServiceException(ErrorConstants.INVALID_SEARCH, e);
+        }
+        for (Object item : criteria) {
+            if (item instanceof SpecSearchCriteria c && !SPRINT_HISTORY_ALLOWED_KEYS.contains(c.getKey())) {
+                throw new ServiceException(ErrorConstants.UNAUTHORIZED);
+            }
+        }
+        try {
+            return new GenericSpecificationsBuilder<SprintChange>().build(criteria, SearchSpecification::new);
+        } catch (IllegalArgumentException e) {
+            throw new ServiceException(ErrorConstants.INVALID_SEARCH, e);
+        }
     }
 
 
