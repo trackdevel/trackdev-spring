@@ -104,8 +104,7 @@ public class PersonalAccessTokenService
         // outside the transaction boundary (in the PAT filter)
         user.getRoles().size();
 
-        pat.setLastUsedAt(ZonedDateTime.now(ZoneId.of("UTC")));
-        repo().save(pat);
+        repo().updateLastUsedAt(pat.getId(), ZonedDateTime.now(ZoneId.of("UTC")));
 
         return pat;
     }
@@ -133,20 +132,6 @@ public class PersonalAccessTokenService
 
         log.info("PAT revoked for user: {}, tokenId: {}", userId, tokenId);
         auditLogger.logAdminAction(userId, "PAT_REVOKED", userId, "tokenId=" + tokenId);
-    }
-
-    @Transactional
-    public void revokeAllTokensForUser(String userId) {
-        User user = userService.get(userId);
-        List<PersonalAccessToken> activeTokens =
-            repo().findByUserAndRevokedFalseOrderByCreatedAtDesc(user);
-        for (PersonalAccessToken pat : activeTokens) {
-            pat.setRevoked(true);
-            repo().save(pat);
-        }
-        if (!activeTokens.isEmpty()) {
-            log.info("All PATs revoked for user: {} (count: {})", userId, activeTokens.size());
-        }
     }
 
     public static class PersonalAccessTokenWithPlaintext {

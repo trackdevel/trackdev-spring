@@ -1,5 +1,6 @@
 package org.trackdev.api.entity;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.databind.annotation.JsonSerialize;
 
 import jakarta.persistence.*;
@@ -56,6 +57,14 @@ public class User extends BaseEntityUUID {
 
   @Column(columnDefinition = "TIMESTAMP")
   private ZonedDateTime lastLogin;
+
+  /**
+   * Session tokens issued before this instant are rejected. Null when none has been revoked.
+   * Not updatable: saving a User writes every column, so a save that read the row before a
+   * revocation would undo it. Only UserRepository.updateTokensValidFrom changes it.
+   */
+  @Column(name = "tokens_valid_from", columnDefinition = "TIMESTAMP", insertable = false, updatable = false)
+  private ZonedDateTime tokensValidFrom;
 
   @OneToMany(cascade = CascadeType.ALL, mappedBy = "owner")
   private Collection<Subject> subjectsOwns = new ArrayList<>();
@@ -260,6 +269,9 @@ public class User extends BaseEntityUUID {
   public void setLastLogin(ZonedDateTime lastLogin) {
     this.lastLogin = lastLogin;
   }
+
+  @JsonIgnore
+  public ZonedDateTime getTokensValidFrom() { return tokensValidFrom; }
 
   public void addOwnCourse(Subject subject) { subjectsOwns.add(subject); }
 

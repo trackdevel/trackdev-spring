@@ -96,12 +96,21 @@ trackdev:
   firebase:
     service-account-path: ${FIREBASE_SERVICE_ACCOUNT_JSON:}
 
+# Do not serve the API docs in production
+springdoc:
+  api-docs:
+    enabled: false
+  swagger-ui:
+    enabled: false
+
 management:
   server:
     port: 8081
+    # nginx does not proxy this port, so only local monitoring may reach it
+    address: 127.0.0.1
   endpoint:
     health:
-      show-details: always
+      show-details: when-authorized
       
 ---
 # Profile: mysqldb

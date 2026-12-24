@@ -1,11 +1,14 @@
 package org.trackdev.api.repository;
 
+import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 import org.springframework.stereotype.Repository;
 import org.trackdev.api.configuration.UserType;
 import org.trackdev.api.entity.User;
 
+import java.time.ZonedDateTime;
+import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 
@@ -55,5 +58,21 @@ public interface UserRepository extends BaseRepositoryUUID<User> {
      * Find all users that have GitHub info linked
      */
     List<User> findByGithubInfoIsNotNull();
+
+    /** What decides whether a session token of the user is still good. */
+    interface SessionStatus {
+        Boolean getEnabled();
+        ZonedDateTime getTokensValidFrom();
+    }
+
+    @Query("SELECT u.enabled AS enabled, u.tokensValidFrom AS tokensValidFrom FROM User u WHERE u.id = :id")
+    Optional<SessionStatus> findSessionStatusById(@Param("id") String id);
+
+    @Modifying
+    @Query("UPDATE User u SET u.tokensValidFrom = :tokensValidFrom WHERE u.id = :id")
+    void updateTokensValidFrom(@Param("id") String id, @Param("tokensValidFrom") ZonedDateTime tokensValidFrom);
+
+    @Query("SELECT DISTINCT u FROM User u JOIN u.projects p WHERE p.id IN :projectIds")
+    List<User> findMembersOfProjects(@Param("projectIds") Collection<Long> projectIds);
 
 }

@@ -119,6 +119,7 @@ public class PasswordResetService extends BaseServiceUUID<PasswordResetToken, Pa
         
         // Update password
         user.setPassword(passwordEncoder.encode(newPassword));
+        userService.revokeAllAccess(user.getId());
         user.setChangePassword(false);
         user.setRecoveryCode(null); // Clear old recovery code if any
         userService.repo().save(user);

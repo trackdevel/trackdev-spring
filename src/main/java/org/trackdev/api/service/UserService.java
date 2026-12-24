@@ -16,12 +16,15 @@ import org.trackdev.api.entity.GithubInfo;
 import org.trackdev.api.entity.Project;
 import org.trackdev.api.entity.Role;
 import org.trackdev.api.entity.User;
+import org.trackdev.api.repository.PersonalAccessTokenRepository;
 import org.trackdev.api.repository.UserPushTokenRepository;
 import org.trackdev.api.repository.UserRepository;
 import org.trackdev.api.utils.ErrorConstants;
 
 import java.time.ZonedDateTime;
 import java.time.ZoneId;
+import java.time.temporal.ChronoUnit;
+import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 
@@ -52,6 +55,10 @@ public class UserService extends BaseServiceUUID<User, UserRepository> {
 
     @Autowired
     private UserPushTokenRepository userPushTokenRepository;
+
+    // The repository, because PersonalAccessTokenService already depends on this service
+    @Autowired
+    private PersonalAccessTokenRepository personalAccessTokenRepository;
 
 
     public User matchPassword(String email, String password) {
@@ -185,6 +192,24 @@ public class UserService extends BaseServiceUUID<User, UserRepository> {
         return repo().findByUsername(githubUsername).orElse(null);
     }
 
+    /**
+     * Same as {@link #findByGithubUsernameOrUsername}, but only among the members of the given
+     * projects. Use it when the username comes from outside, so it cannot name an unrelated user.
+     */
+    @Transactional(readOnly = true)
+    public User findProjectMemberByGithubUsernameOrUsername(String githubUsername, Collection<Long> projectIds) {
+        if (githubUsername == null || githubUsername.isBlank()) {
+            return null;
+        }
+        // The GitHub login is encrypted, so members are filtered in memory
+        List<User> members = repo().findMembersOfProjects(projectIds);
+        return members.stream()
+                .filter(u -> u.getGithubInfo() != null && githubUsername.equalsIgnoreCase(u.getGithubInfo().getLogin()))
+                .findFirst()
+                .or(() -> members.stream().filter(u -> githubUsername.equalsIgnoreCase(u.getUsername())).findFirst())
+                .orElse(null);
+    }
+
     public User getByEmail(String email) {
         User user = repo().findByEmail(email);
         if(user == null) {
@@ -234,6 +259,26 @@ public class UserService extends BaseServiceUUID<User, UserRepository> {
         repo.save(user);
     }
 
+    /**
+     * End every session of the user, on all devices, by rejecting the tokens issued until now.
+     * Personal access tokens keep working: use {@link #revokeAllAccess} to end them too.
+     */
+    @Transactional
+    public void revokeTokens(String userId) {
+        // Same precision as the column, so the database cannot round it past a token issued next
+        repo().updateTokensValidFrom(userId, ZonedDateTime.now(ZoneId.of("UTC")).truncatedTo(ChronoUnit.MILLIS));
+    }
+
+    /**
+     * End every session and personal access token of the user. For password changes and disabled
+     * accounts, where whoever holds an old credential must lose access.
+     */
+    @Transactional
+    public void revokeAllAccess(String userId) {
+        revokeTokens(userId);
+        personalAccessTokenRepository.revokeAllByUserId(userId);
+    }
+
     @Transactional
     public void setCurrentProject(User user, Project project) {
         user.setCurrentProject(project.getId());
@@ -243,6 +288,7 @@ public class UserService extends BaseServiceUUID<User, UserRepository> {
     @Transactional
     public void changePassword(User user, String newpassword) {
         user.setPassword(passwordEncoder.encode(newpassword));
+        revokeAllAccess(user.getId());
         user.setChangePassword(false);
         repo().save(user);
     }
@@ -256,6 +302,7 @@ public class UserService extends BaseServiceUUID<User, UserRepository> {
         User user = get(userId);
         matchPassword(user.getEmail(), oldPassword);
         user.setPassword(passwordEncoder.encode(newPassword));
+        revokeAllAccess(user.getId());
         user.setChangePassword(false);
         repo().save(user);
     }
@@ -271,6 +318,7 @@ public class UserService extends BaseServiceUUID<User, UserRepository> {
             throw new ServiceException(ErrorConstants.RECOVERY_CODE_NOT_MATCH);
         }
         user.setPassword(passwordEncoder.encode(newPassword));
+        revokeAllAccess(user.getId());
         user.setChangePassword(false);
         user.setRecoveryCode(null);
         repo().save(user);
@@ -290,6 +338,7 @@ public class UserService extends BaseServiceUUID<User, UserRepository> {
             enabled.ifPresent(newEnabled -> {
                 user.setEnabled(newEnabled);
                 if (Boolean.FALSE.equals(newEnabled)) {
+                    revokeAllAccess(user.getId());
                     userPushTokenRepository.deleteByUser(user);
                 }
             });

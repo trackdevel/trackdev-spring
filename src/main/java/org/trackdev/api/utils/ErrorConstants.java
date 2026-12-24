@@ -214,6 +214,7 @@ public final class ErrorConstants {
 
     // Input validation errors
     public static final String INPUT_CONTAINS_HTML = "error.input.contains.html";
+    public static final String INVALID_SEARCH = "error.search.invalid";
 
     public static final String EMPTY = "";
 }

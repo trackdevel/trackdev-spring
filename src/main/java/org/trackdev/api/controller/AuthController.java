@@ -11,6 +11,8 @@ import org.springframework.validation.BindingResult;
 import org.springframework.web.bind.annotation.*;
 import org.trackdev.api.configuration.AuthorizationConfiguration;
 import org.trackdev.api.configuration.CookieManager;
+import org.trackdev.api.configuration.JWTAuthorizationFilter;
+import org.trackdev.api.configuration.JWTTokenRefreshFilter;
 import org.trackdev.api.configuration.RateLimiter;
 import org.trackdev.api.controller.exceptions.ControllerException;
 import org.trackdev.api.dto.LoginResponseDTO;
@@ -62,6 +64,9 @@ public class AuthController extends BaseController {
 
     @Autowired
     UserMapper userMapper;
+
+    @Autowired
+    JWTTokenRefreshFilter jwtTokenRefreshFilter;
 
     @Autowired
     org.trackdev.api.service.PasswordResetService passwordResetService;
@@ -117,12 +122,14 @@ public class AuthController extends BaseController {
     }
 
     @Operation(summary = "Logout user",
-            description = "Logout user",
+            description = "Logout user on all devices",
             security = {@SecurityRequirement(name = "bearerAuth")})
     @PostMapping(path="/logout")
-    public ResponseEntity<Void> logout(HttpServletRequest request,
+    public ResponseEntity<Void> logout(Principal principal,
+                                                     HttpServletRequest request,
                                                      HttpServletResponse response) {
 
+        userService.revokeTokens(super.getUserId(principal));
         cookieManager.removeCookie(request, response, COOKIE_NAME);
         return okNoContent();
     }
@@ -152,6 +159,8 @@ public class AuthController extends BaseController {
             security = {@SecurityRequirement(name = "bearerAuth")})
     @PostMapping(path="/password")
     public ResponseEntity<Void> changePassword(Principal principal,
+                                               HttpServletRequest request,
+                                               HttpServletResponse response,
                                                @Valid @RequestBody ChangePasswordT userBody,
                                                BindingResult result) {
         if (result.hasErrors()) {
@@ -163,6 +172,8 @@ public class AuthController extends BaseController {
         String userId = super.getUserId(principal);
         // All operations in a single transaction
         userService.changePasswordWithVerification(userId, userBody.oldPassword, userBody.newPassword);
+        // The change revoked every session token. Keep only the session that made it.
+        jwtTokenRefreshFilter.refreshToken(request, response, userId);
 
         return okNoContent();
     }
@@ -270,13 +281,15 @@ public class AuthController extends BaseController {
 
         long durationInMilliseconds = authorizationConfiguration.getTokenLifetimeInMinutes() * 60L * 1000L;
 
+        long now = System.currentTimeMillis();
         String token = Jwts
                 .builder()
                 .id(java.util.UUID.randomUUID().toString())  // Unique JTI for each token
                 .subject(user.getId())  // User UUID as subject
                 .claim("authorities", userRoles)
-                .issuedAt(new Date(System.currentTimeMillis()))
-                .expiration(new Date(System.currentTimeMillis() + durationInMilliseconds))
+                .claim(JWTAuthorizationFilter.ISSUED_AT_MILLIS_CLAIM, now)
+                .issuedAt(new Date(now))
+                .expiration(new Date(now + durationInMilliseconds))
                 .signWith(authorizationConfiguration.getKey())
                 .compact();
 
