@@ -24,6 +24,7 @@ import org.trackdev.api.utils.ErrorConstants;
 import java.time.ZonedDateTime;
 import java.time.ZoneId;
 import java.time.temporal.ChronoUnit;
+import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 
@@ -189,6 +190,24 @@ public class UserService extends BaseServiceUUID<User, UserRepository> {
         }
         // Fallback to system username
         return repo().findByUsername(githubUsername).orElse(null);
+    }
+
+    /**
+     * Same as {@link #findByGithubUsernameOrUsername}, but only among the members of the given
+     * projects. Use it when the username comes from outside, so it cannot name an unrelated user.
+     */
+    @Transactional(readOnly = true)
+    public User findProjectMemberByGithubUsernameOrUsername(String githubUsername, Collection<Long> projectIds) {
+        if (githubUsername == null || githubUsername.isBlank()) {
+            return null;
+        }
+        // The GitHub login is encrypted, so members are filtered in memory
+        List<User> members = repo().findMembersOfProjects(projectIds);
+        return members.stream()
+                .filter(u -> u.getGithubInfo() != null && githubUsername.equalsIgnoreCase(u.getGithubInfo().getLogin()))
+                .findFirst()
+                .or(() -> members.stream().filter(u -> githubUsername.equalsIgnoreCase(u.getUsername())).findFirst())
+                .orElse(null);
     }
 
     public User getByEmail(String email) {

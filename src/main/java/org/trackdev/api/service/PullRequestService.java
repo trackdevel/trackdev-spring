@@ -102,15 +102,18 @@ public class PullRequestService extends BaseServiceUUID<PullRequest, PullRequest
      * @param authorLogin The PR author's GitHub login
      * @param action The webhook action (opened, closed, reopened, etc.)
      * @param senderLogin The GitHub user who triggered the action
+     * @param webhookProjectIds The projects whose webhook secret signed the event
      * @return The created or updated PullRequest
      */
     @Transactional
     public PullRequest processWebhookEvent(String prUrl, String nodeId,
                                            Integer prNumber, String title, String body,
                                            String state, Boolean merged, String repoFullName,
-                                           String authorLogin, String action, String senderLogin) {
+                                           String authorLogin, String action, String senderLogin,
+                                           Set<Long> webhookProjectIds) {
         // Find or create the PR by URL
         Optional<PullRequest> existingPR = this.repo.findByUrl(prUrl);
+        existingPR.ifPresent(existing -> checkWebhookCanUpdate(existing, webhookProjectIds));
         PullRequest pr;
         boolean isNewPR = existingPR.isEmpty();
         boolean wasMerged = existingPR.isPresent() && Boolean.TRUE.equals(existingPR.get().getMerged());
@@ -134,7 +137,7 @@ public class PullRequestService extends BaseServiceUUID<PullRequest, PullRequest
             
             // Try to find author by GitHub login or username
             if (authorLogin != null) {
-                User author = userService.findByGithubUsernameOrUsername(authorLogin);
+                User author = userService.findProjectMemberByGithubUsernameOrUsername(authorLogin, webhookProjectIds);
                 if (author != null) {
                     pr.setAuthor(author);
                 }
@@ -144,11 +147,14 @@ public class PullRequestService extends BaseServiceUUID<PullRequest, PullRequest
         this.repo.save(pr);
 
         // Always record the change event for this webhook action
-        recordPullRequestChange(pr, action, senderLogin, title, prNumber, repoFullName, merged);
+        recordPullRequestChange(pr, action, senderLogin, title, prNumber, repoFullName, merged, webhookProjectIds);
 
-        // After any state change, enforce status invariants on all linked tasks
+        // After any state change, enforce status invariants on the linked tasks of these projects
+        List<Task> projectTasks = pr.getTasks().stream()
+                .filter(task -> isInProjects(task, webhookProjectIds))
+                .toList();
         if (!isNewPR) {
-            for (Task task : pr.getTasks()) {
+            for (Task task : projectTasks) {
                 enforceTaskStatusInvariants(task);
             }
         }
@@ -157,13 +163,32 @@ public class PullRequestService extends BaseServiceUUID<PullRequest, PullRequest
         // only fires this for newly-linked tasks; the usual flow is opened-then-merged
         // (already linked), so without this block the merge push is silently dropped.
         if (!wasMerged && Boolean.TRUE.equals(merged)) {
-            User actor = userService.findByGithubUsernameOrUsername(senderLogin);
-            for (Task task : pr.getTasks()) {
+            User actor = userService.findProjectMemberByGithubUsernameOrUsername(senderLogin, webhookProjectIds);
+            for (Task task : projectTasks) {
                 fcmNotificationService.notifyPrMerged(pr, task, actor);
             }
         }
 
         return pr;
+    }
+
+    /**
+     * Whether a task belongs to one of the projects whose webhook secret signed the event.
+     */
+    private static boolean isInProjects(Task task, Set<Long> webhookProjectIds) {
+        return task.getProject() != null && webhookProjectIds.contains(task.getProject().getId());
+    }
+
+    /**
+     * Anyone can register a repository in their own project and sign events for it, so a PR that is
+     * linked only to tasks of other projects must not change because of this project's webhook.
+     */
+    private void checkWebhookCanUpdate(PullRequest pr, Set<Long> webhookProjectIds) {
+        Set<Task> tasks = pr.getTasks();
+        if (!tasks.isEmpty() && tasks.stream().noneMatch(task -> isInProjects(task, webhookProjectIds))) {
+            log.warn("Webhook for projects {} tried to update PR {} of another project", webhookProjectIds, pr.getUrl());
+            throw new ServiceException(ErrorConstants.UNAUTHORIZED);
+        }
     }
 
     /**
@@ -174,11 +199,14 @@ public class PullRequestService extends BaseServiceUUID<PullRequest, PullRequest
      * @param pr The existing PullRequest to link
      * @param action The webhook action for activity recording
      * @param senderLogin The GitHub user who triggered the action
+     * @param webhookProjectIds The projects whose webhook secret signed the event
      */
     @Transactional
-    public void linkPullRequestToTask(String taskKey, PullRequest pr, String action, String senderLogin) {
-        // Find the task by key
+    public void linkPullRequestToTask(String taskKey, PullRequest pr, String action, String senderLogin,
+                                      Set<Long> webhookProjectIds) {
+        // Find the task by key. A task of another project is reported as not found.
         Task task = taskService.findByTaskKey(taskKey)
+                .filter(t -> isInProjects(t, webhookProjectIds))
                 .orElseThrow(() -> new EntityNotFound("Task", taskKey));
         
         // Check if already linked to this task
@@ -189,7 +217,7 @@ public class PullRequestService extends BaseServiceUUID<PullRequest, PullRequest
             this.repo.save(pr);
 
             // Record activity for the new link
-            recordPullRequestActivity(pr, task, action, pr.getMerged(), senderLogin);
+            recordPullRequestActivity(pr, task, action, pr.getMerged(), senderLogin, webhookProjectIds);
 
             // Enforce status invariants after linking (e.g. open PR linked to DONE task)
             enforceTaskStatusInvariants(task);
@@ -202,9 +230,10 @@ public class PullRequestService extends BaseServiceUUID<PullRequest, PullRequest
      *
      * @param prUrl The PR URL (used to reload the PR within this transaction)
      * @param currentTaskKeys The set of task keys currently found in the PR body
+     * @param webhookProjectIds The projects whose webhook secret signed the event
      */
     @Transactional
-    public void unlinkRemovedTasks(String prUrl, Set<String> currentTaskKeys) {
+    public void unlinkRemovedTasks(String prUrl, Set<String> currentTaskKeys, Set<Long> webhookProjectIds) {
         Optional<PullRequest> optPr = this.repo.findByUrl(prUrl);
         if (optPr.isEmpty()) return;
         PullRequest pr = optPr.get();
@@ -218,6 +247,9 @@ public class PullRequestService extends BaseServiceUUID<PullRequest, PullRequest
         Set<Task> linkedTasks = new HashSet<>(pr.getTasks());
 
         for (Task task : linkedTasks) {
+            if (!isInProjects(task, webhookProjectIds)) {
+                continue;
+            }
             String taskKey = task.getTaskKey();
             if (taskKey != null && !normalizedKeys.contains(taskKey.toLowerCase())) {
                 task.removePullRequest(pr);
@@ -289,6 +321,7 @@ public class PullRequestService extends BaseServiceUUID<PullRequest, PullRequest
      * @param authorLogin The PR author's GitHub login
      * @param action The webhook action (opened, closed, reopened, etc.)
      * @param senderLogin The GitHub user who triggered the action
+     * @param webhookProjectIds The projects whose webhook secret signed the event
      * @return The linked or updated PullRequest
      */
     @Deprecated
@@ -297,13 +330,15 @@ public class PullRequestService extends BaseServiceUUID<PullRequest, PullRequest
                                               Integer prNumber, String title, String state,
                                               Boolean merged, String repoFullName, String authorLogin,
                                               String action, String senderLogin,
-                                              boolean recordChange) {
-        // Find the task by key
+                                              boolean recordChange, Set<Long> webhookProjectIds) {
+        // Find the task by key. A task of another project is reported as not found.
         Task task = taskService.findByTaskKey(taskKey)
+                .filter(t -> isInProjects(t, webhookProjectIds))
                 .orElseThrow(() -> new EntityNotFound("Task", taskKey));
         
         // Find or create the PR
         Optional<PullRequest> existingPR = this.repo.findByUrl(prUrl);
+        existingPR.ifPresent(existing -> checkWebhookCanUpdate(existing, webhookProjectIds));
         PullRequest pr;
         boolean isNewPR = existingPR.isEmpty();
         boolean isNewLink = true;
@@ -334,7 +369,7 @@ public class PullRequestService extends BaseServiceUUID<PullRequest, PullRequest
             
             // Try to find author by GitHub login or username
             if (authorLogin != null) {
-                User author = userService.findByGithubUsernameOrUsername(authorLogin);
+                User author = userService.findProjectMemberByGithubUsernameOrUsername(authorLogin, webhookProjectIds);
                 if (author != null) {
                     pr.setAuthor(author);
                 }
@@ -349,9 +384,9 @@ public class PullRequestService extends BaseServiceUUID<PullRequest, PullRequest
         
         // Record change history based on action - only once per PR, not per task
         if (recordChange) {
-            recordPullRequestChange(pr, action, senderLogin, title, prNumber, repoFullName, merged);
+            recordPullRequestChange(pr, action, senderLogin, title, prNumber, repoFullName, merged, webhookProjectIds);
             // Record activity for all linked tasks
-            recordPullRequestActivity(pr, task, action, merged, senderLogin);
+            recordPullRequestActivity(pr, task, action, merged, senderLogin, webhookProjectIds);
         }
         
         return pr;
@@ -360,8 +395,9 @@ public class PullRequestService extends BaseServiceUUID<PullRequest, PullRequest
     /**
      * Record activity for pull request events.
      */
-    private void recordPullRequestActivity(PullRequest pr, Task task, String action, Boolean merged, String senderLogin) {
-        User actor = userService.findByGithubUsernameOrUsername(senderLogin);
+    private void recordPullRequestActivity(PullRequest pr, Task task, String action, Boolean merged, String senderLogin,
+                                           Set<Long> webhookProjectIds) {
+        User actor = userService.findProjectMemberByGithubUsernameOrUsername(senderLogin, webhookProjectIds);
         if (actor == null) {
             // Actor not found - skip activity recording
             return;
@@ -401,11 +437,12 @@ public class PullRequestService extends BaseServiceUUID<PullRequest, PullRequest
      * Always records a change for every webhook event.
      */
     private void recordPullRequestChange(PullRequest pr, String action, String senderLogin,
-                                          String title, Integer prNumber, String repoFullName, Boolean merged) {
+                                          String title, Integer prNumber, String repoFullName, Boolean merged,
+                                          Set<Long> webhookProjectIds) {
         PullRequestChange change = null;
         
-        // Try to find the system user who triggered this action
-        User systemUser = userService.findByGithubUsernameOrUsername(senderLogin);
+        // Try to find the project member who triggered this action
+        User systemUser = userService.findProjectMemberByGithubUsernameOrUsername(senderLogin, webhookProjectIds);
         
         switch (action) {
             case "opened":

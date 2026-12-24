@@ -14,6 +14,8 @@ import org.trackdev.api.entity.GitHubRepo;
 import org.trackdev.api.entity.PullRequest;
 import org.trackdev.api.mapper.PullRequestMapper;
 import org.trackdev.api.repository.GitHubRepoRepository;
+import org.trackdev.api.service.GithubPullRequestClient;
+import org.trackdev.api.service.GithubPullRequestClient.GithubPullRequest;
 import org.trackdev.api.service.PullRequestService;
 
 import javax.crypto.Mac;
@@ -22,6 +24,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.InvalidKeyException;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.time.Duration;
 import java.util.*;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -32,6 +35,7 @@ import java.util.regex.Pattern;
  * 
  * Security: Webhooks are authenticated via HMAC-SHA256 signature verification.
  * Each repository has its own unique webhook secret stored in the database.
+ * Project members can set that secret, so the pull request itself is read from GitHub.
  */
 @Hidden
 @RestController
@@ -47,8 +51,14 @@ public class HookController extends BaseController {
      */
     private static final Pattern TASK_KEY_PATTERN = Pattern.compile("[A-Za-z0-9]{3,5}-[1-9][0-9]{0,3}");
 
+    /** No new question to GitHub after this long, so that the last one ends before it gives up on us. */
+    private static final Duration CONFIRMATION_BUDGET = Duration.ofSeconds(4);
+
     @Autowired
     PullRequestService pullRequestService;
+
+    @Autowired
+    GithubPullRequestClient githubPullRequestClient;
 
     @Autowired
     GitHubRepoRepository gitHubRepoRepository;
@@ -63,6 +73,8 @@ public class HookController extends BaseController {
      * 
      * Security: Verifies the X-Hub-Signature-256 header against the stored
      * webhook secret for the repository. Returns 401 if signature is invalid.
+     * The pull request data is then read from GitHub, and only the action and the sender are
+     * taken from the payload. Returns 502 or 409 if GitHub does not confirm the event.
      */
     @PostMapping(path = "/github/pr")
     public ResponseEntity<WebhookResponse> handlePullRequest(
@@ -112,18 +124,20 @@ public class HookController extends BaseController {
                     .body(new WebhookResponse("error", "Repository not registered"));
         }
 
-        // Verify signature against at least one matching repo's secret
-        boolean signatureValid = false;
+        // Verify the signature against each matching repo's secret. Several projects can register
+        // the same repo, so the event only speaks for the projects whose own secret signed it.
+        Set<Long> verifiedProjectIds = new HashSet<>();
+        List<GitHubRepo> verifiedRepos = new ArrayList<>();
         for (GitHubRepo repo : repos) {
             String secret = repo.getWebhookSecret();
             if (secret != null && !secret.isEmpty() && verifySignature(rawPayload, signature, secret)) {
-                signatureValid = true;
+                verifiedProjectIds.add(repo.getProjectId());
+                verifiedRepos.add(repo);
                 log.debug("Signature verified for repo {} (project {})", repoFullName, repo.getProjectId());
-                break;
             }
         }
 
-        if (!signatureValid) {
+        if (verifiedProjectIds.isEmpty()) {
             log.warn("Invalid webhook signature for repository: {}", repoFullName);
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
                     .body(new WebhookResponse("error", "Invalid signature"));
@@ -142,32 +156,51 @@ public class HookController extends BaseController {
             return ResponseEntity.badRequest().body(new WebhookResponse("error", "Missing pull_request data"));
         }
         
-        String authorLogin = pr.user != null ? pr.user.login : null;
+        // The signature only proves control of this repo's secret, so the PR must be in this repo
+        String expectedUrl = "https://github.com/" + repoFullName + "/pull/" + pr.number;
+        if (!expectedUrl.equalsIgnoreCase(pr.html_url)) {
+            log.warn("Webhook for {} refers to a PR outside the repository: {}", repoFullName, pr.html_url);
+            return ResponseEntity.badRequest().body(new WebhookResponse("error", "Pull request does not belong to repository"));
+        }
+
+        GithubPullRequest confirmed = askGithub(verifiedRepos, pr.number);
+        if (confirmed == null || !expectedUrl.equalsIgnoreCase(confirmed.htmlUrl())) {
+            log.warn("PR #{} of {} refused: not confirmed by GitHub", pr.number, repoFullName);
+            return ResponseEntity.status(HttpStatus.BAD_GATEWAY).body(new WebhookResponse("error",
+                    "Could not confirm the pull request with GitHub. Check the repository access token, then redeliver."));
+        }
+        if (Boolean.TRUE.equals(pr.merged) && !confirmed.merged()) {
+            // Forged, or the API is behind the webhook. Saving "not merged" would lose a real merge silently
+            log.warn("PR #{} of {} refused: the event says merged but GitHub does not", pr.number, repoFullName);
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(new WebhookResponse("error",
+                    "GitHub does not report this pull request as merged. Redeliver if it is."));
+        }
+
         String senderLogin = prEvent.sender != null ? prEvent.sender.login : null;
         
         log.info("Processing PR #{} from {} - action: {} by {}", pr.number, repoFullName, action, senderLogin);
         
         // Always create/update the PR and record the change event first
         PullRequest pullRequest = pullRequestService.processWebhookEvent(
-                pr.html_url,
-                pr.node_id,
+                confirmed.htmlUrl(),
+                confirmed.nodeId(),
                 pr.number,
-                pr.title,
-                pr.body,
-                pr.state,
-                pr.merged,
+                confirmed.title(),
+                confirmed.body(),
+                confirmed.state(),
+                confirmed.merged(),
                 repoFullName,
-                authorLogin,
+                confirmed.authorLogin(),
                 action,
-                senderLogin
+                senderLogin,
+                verifiedProjectIds
         );
         
         // Extract task keys from PR body for linking
-        String prBody = pr.body != null ? pr.body : "";
-        Set<String> taskKeys = extractTaskKeys(prBody);
+        Set<String> taskKeys = extractTaskKeys(confirmed.body());
 
         // Unlink tasks whose keys are no longer in the PR description
-        pullRequestService.unlinkRemovedTasks(pullRequest.getUrl(), taskKeys);
+        pullRequestService.unlinkRemovedTasks(pullRequest.getUrl(), taskKeys, verifiedProjectIds);
 
         if (taskKeys.isEmpty()) {
             log.debug("No task keys found in PR #{}", pr.number);
@@ -182,7 +215,7 @@ public class HookController extends BaseController {
 
         for (String taskKey : taskKeys) {
             try {
-                pullRequestService.linkPullRequestToTask(taskKey.toLowerCase(), pullRequest, action, senderLogin);
+                pullRequestService.linkPullRequestToTask(taskKey.toLowerCase(), pullRequest, action, senderLogin, verifiedProjectIds);
                 linkedPRs.add(pullRequestMapper.toDTO(pullRequest));
                 log.info("Linked PR #{} to task {}", pr.number, taskKey);
             } catch (Exception e) {
@@ -199,6 +232,26 @@ public class HookController extends BaseController {
         response.errors = errors.isEmpty() ? null : errors;
         
         return ResponseEntity.ok(response);
+    }
+
+    /**
+     * Read the pull request from GitHub with the token of the first repository that gets an answer.
+     *
+     * @param repos The repositories whose secret signed the event
+     * @return The pull request, or null if GitHub did not confirm it
+     */
+    private GithubPullRequest askGithub(List<GitHubRepo> repos, Integer number) {
+        long start = System.nanoTime();
+        for (GitHubRepo repo : repos) {
+            if (System.nanoTime() - start > CONFIRMATION_BUDGET.toNanos()) {
+                break;
+            }
+            Optional<GithubPullRequest> answer = githubPullRequestClient.fetch(repo, number);
+            if (answer.isPresent()) {
+                return answer.get();
+            }
+        }
+        return null;
     }
 
     /**
@@ -289,7 +342,7 @@ public class HookController extends BaseController {
         }
     }
 
-    // GitHub webhook payload DTOs
+    // GitHub webhook payload DTOs. Pull request data must come from GitHub, not from here
     @JsonIgnoreProperties(ignoreUnknown = true)
     static class GithubPullRequestEvent {
         public String action;
@@ -302,15 +355,9 @@ public class HookController extends BaseController {
     @JsonIgnoreProperties(ignoreUnknown = true)
     static class GithubPR {
         public Long id;
-        public String node_id;
         public Integer number;
-        public String url;
         public String html_url;
-        public String title;
-        public String body;
-        public String state;
         public Boolean merged;
-        public GithubUser user;
     }
 
     @JsonIgnoreProperties(ignoreUnknown = true)

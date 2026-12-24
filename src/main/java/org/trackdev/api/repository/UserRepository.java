@@ -8,6 +8,7 @@ import org.trackdev.api.configuration.UserType;
 import org.trackdev.api.entity.User;
 
 import java.time.ZonedDateTime;
+import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 
@@ -70,5 +71,8 @@ public interface UserRepository extends BaseRepositoryUUID<User> {
     @Modifying
     @Query("UPDATE User u SET u.tokensValidFrom = :tokensValidFrom WHERE u.id = :id")
     void updateTokensValidFrom(@Param("id") String id, @Param("tokensValidFrom") ZonedDateTime tokensValidFrom);
+
+    @Query("SELECT DISTINCT u FROM User u JOIN u.projects p WHERE p.id IN :projectIds")
+    List<User> findMembersOfProjects(@Param("projectIds") Collection<Long> projectIds);
 
 }
