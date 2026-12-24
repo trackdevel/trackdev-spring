@@ -50,7 +50,7 @@ public class SecurityConfiguration {
                 .authenticationEntryPoint(new HttpStatusEntryPoint(HttpStatus.UNAUTHORIZED)))
             .authorizeHttpRequests(requests -> requests
                 .dispatcherTypeMatchers(DispatcherType.ASYNC).permitAll()
-                .requestMatchers(HttpMethod.GET, "/actuator/**").permitAll()
+                .requestMatchers(HttpMethod.GET, "/actuator/health").permitAll()
                 .requestMatchers(HttpMethod.POST, "/auth/login", "/auth/recovery/**").permitAll()
                 .requestMatchers(HttpMethod.POST, "/auth/forgot-password", "/auth/reset-password").permitAll()
                 .requestMatchers(HttpMethod.GET, "/auth/reset-password/validate").permitAll()
@@ -59,7 +59,6 @@ public class SecurityConfiguration {
                 .requestMatchers(HttpMethod.POST, "/discord/interactions").permitAll()
                 .requestMatchers(HttpMethod.POST, "/invites/*/accept").permitAll()
                 .requestMatchers("/hooks/**").permitAll()  // GitHub webhooks (unauthenticated, validated via signature)
-                .requestMatchers("/swagger-ui.html", "/swagger-ui/**", "/v3/api-docs/**", "/swagger-resources/**").permitAll()
                 .anyRequest().authenticated())
             .addFilterBefore(
                 new JWTAuthorizationFilter(authorizationConfiguration, cookieManager),

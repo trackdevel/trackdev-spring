@@ -107,11 +107,6 @@ public class JWTAuthorizationFilter extends OncePerRequestFilter {
             return true;
         }
         
-        // Swagger/OpenAPI endpoints
-        if (path.startsWith("/swagger-ui") || path.startsWith("/v3/api-docs") || path.startsWith("/swagger-resources")) {
-            return true;
-        }
-        
         return false;
     }
 
