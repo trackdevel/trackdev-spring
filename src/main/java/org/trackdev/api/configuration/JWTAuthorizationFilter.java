@@ -10,6 +10,7 @@ import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.web.filter.OncePerRequestFilter;
 import org.springframework.web.util.WebUtils;
 import org.trackdev.api.model.ErrorEntity;
+import org.trackdev.api.repository.UserRepository;
 
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
@@ -19,6 +20,7 @@ import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
 import java.io.PrintWriter;
 import java.text.SimpleDateFormat;
+import java.time.ZonedDateTime;
 import java.util.Base64;
 import java.util.Date;
 import java.util.List;
@@ -29,12 +31,21 @@ public class JWTAuthorizationFilter extends OncePerRequestFilter {
     public static final String HEADER = "Authorization";
     public static final String PREFIX = "Bearer ";
 
+    /**
+     * Issue time in milliseconds. The standard "iat" claim only has seconds, too coarse to tell
+     * whether a token was issued before or after a revocation.
+     */
+    public static final String ISSUED_AT_MILLIS_CLAIM = "iat_ms";
+
     private final AuthorizationConfiguration authorizationConfiguration;
     private final CookieManager cookieManager;
+    private final UserRepository userRepository;
 
-    public JWTAuthorizationFilter(AuthorizationConfiguration authorizationConfiguration, CookieManager cookieManager) {
+    public JWTAuthorizationFilter(AuthorizationConfiguration authorizationConfiguration, CookieManager cookieManager,
+                                  UserRepository userRepository) {
         this.authorizationConfiguration = authorizationConfiguration;
         this.cookieManager = cookieManager;
+        this.userRepository = userRepository;
     }
 
     @Override
@@ -53,6 +64,12 @@ public class JWTAuthorizationFilter extends OncePerRequestFilter {
 
         try {
             Claims claims = validateToken(request);
+            if (claims != null && isRevoked(claims)) {
+                // Go on as anonymous: protected endpoints answer 401 and public ones still work
+                SecurityContextHolder.clearContext();
+                cookieManager.removeCookie(request, response, "trackdev_JWT");
+                claims = null;
+            }
             if (claims != null) {
                 if (claims.get("authorities") != null) {
                     setUpSpringAuthentication(claims);
@@ -82,6 +99,26 @@ public class JWTAuthorizationFilter extends OncePerRequestFilter {
             out.print(new ObjectMapper().writeValueAsString(errorEntityResponse));
             out.flush();
         }
+    }
+
+    /**
+     * Whether the token must be refused although it is valid: its user no longer exists or is
+     * disabled, or it was issued before the user's tokens were last revoked (logout, disabled
+     * account or password change).
+     */
+    private boolean isRevoked(Claims claims) {
+        Number issuedAtMillis = claims.get(ISSUED_AT_MILLIS_CLAIM, Number.class);
+        Date issuedAt = issuedAtMillis != null ? new Date(issuedAtMillis.longValue()) : claims.getIssuedAt();
+        return userRepository.findSessionStatusById(claims.getSubject())
+                .map(status -> !status.getEnabled() || isTokenStale(issuedAt, status.getTokensValidFrom()))
+                .orElse(true);
+    }
+
+    static boolean isTokenStale(Date issuedAt, ZonedDateTime tokensValidFrom) {
+        if (tokensValidFrom == null) {
+            return false;
+        }
+        return issuedAt == null || issuedAt.toInstant().isBefore(tokensValidFrom.toInstant());
     }
 
     /**

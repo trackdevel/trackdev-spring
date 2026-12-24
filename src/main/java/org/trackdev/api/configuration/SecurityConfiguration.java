@@ -12,6 +12,7 @@ import org.springframework.security.config.http.SessionCreationPolicy;
 import org.springframework.security.web.authentication.HttpStatusEntryPoint;
 import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
 import org.springframework.http.HttpMethod;
+import org.trackdev.api.repository.UserRepository;
 import jakarta.servlet.DispatcherType;
 
 /**
@@ -40,6 +41,9 @@ public class SecurityConfiguration {
     @Autowired
     private PATAuthorizationFilter patAuthorizationFilter;
 
+    @Autowired
+    private UserRepository userRepository;
+
     @Bean
     public SecurityFilterChain filterChain(HttpSecurity http) throws Exception {
         http.csrf(csrf -> csrf.disable())
@@ -61,7 +65,7 @@ public class SecurityConfiguration {
                 .requestMatchers("/hooks/**").permitAll()  // GitHub webhooks (unauthenticated, validated via signature)
                 .anyRequest().authenticated())
             .addFilterBefore(
-                new JWTAuthorizationFilter(authorizationConfiguration, cookieManager),
+                new JWTAuthorizationFilter(authorizationConfiguration, cookieManager, userRepository),
                 UsernamePasswordAuthenticationFilter.class)
             .addFilterBefore(patAuthorizationFilter, JWTAuthorizationFilter.class)
             .addFilterAfter(jwtTokenRefreshFilter, JWTAuthorizationFilter.class);

@@ -64,27 +64,10 @@ public class JWTTokenRefreshFilter extends OncePerRequestFilter {
             if (authentication != null && authentication.isAuthenticated()
                     && authentication.getPrincipal() instanceof String) {
 
-                // Skip token refresh for PAT-authenticated requests
-                Boolean isPATAuth = (Boolean) request.getAttribute(
-                    PATAuthorizationFilter.PAT_AUTH_ATTRIBUTE);
-                if (!Boolean.TRUE.equals(isPATAuth)) {
-                    String userId = (String) authentication.getPrincipal();
-
-                    // Skip token refresh for certain endpoints
-                    String requestPath = request.getServletPath();
-                    if (!shouldSkipRefresh(requestPath)) {
-                        // Generate refreshed token
-                        String refreshedToken = generateRefreshedToken(userId);
-
-                        // Add refreshed token to response header
-                        response.setHeader(REFRESHED_TOKEN_HEADER, refreshedToken);
-
-                        // Also update the cookie for web clients
-                        String cookieTokenValue = Base64.getEncoder()
-                                .withoutPadding()
-                                .encodeToString(refreshedToken.getBytes());
-                        cookieManager.addSessionCookie(request, response, COOKIE_NAME, cookieTokenValue);
-                    }
+                // Skip token refresh for certain endpoints
+                String requestPath = request.getServletPath();
+                if (!shouldSkipRefresh(requestPath)) {
+                    refreshToken(request, response, (String) authentication.getPrincipal());
                 }
             }
         } catch (Exception e) {
@@ -96,6 +79,27 @@ public class JWTTokenRefreshFilter extends OncePerRequestFilter {
         filterChain.doFilter(request, response);
     }
     
+    /**
+     * Send the client a new session token, replacing the one it holds. Does nothing for requests
+     * authenticated with a personal access token, which must not be turned into a session.
+     */
+    public void refreshToken(HttpServletRequest request, HttpServletResponse response, String userId) {
+        if (Boolean.TRUE.equals(request.getAttribute(PATAuthorizationFilter.PAT_AUTH_ATTRIBUTE))) {
+            return;
+        }
+
+        String refreshedToken = generateRefreshedToken(userId);
+
+        // Add refreshed token to response header
+        response.setHeader(REFRESHED_TOKEN_HEADER, refreshedToken);
+
+        // Also update the cookie for web clients
+        String cookieTokenValue = Base64.getEncoder()
+                .withoutPadding()
+                .encodeToString(refreshedToken.getBytes());
+        cookieManager.addSessionCookie(request, response, COOKIE_NAME, cookieTokenValue);
+    }
+
     /**
      * Skip token refresh for certain endpoints to avoid unnecessary overhead.
      */
@@ -112,6 +116,9 @@ public class JWTTokenRefreshFilter extends OncePerRequestFilter {
      * Generate a new JWT token with refreshed expiration time.
      */
     private String generateRefreshedToken(String userId) {
+        // Taken before reading the user, so a revocation made meanwhile also covers this token
+        long now = System.currentTimeMillis();
+
         // Fetch user data within transactional context to avoid lazy initialization issues
         List<String> userRoles = userService.getRoles(userId).stream()
                 .map(roleName -> "ROLE_" + roleName)
@@ -124,8 +131,9 @@ public class JWTTokenRefreshFilter extends OncePerRequestFilter {
                 .id(java.util.UUID.randomUUID().toString())  // Unique JTI for each token
                 .subject(userId)  // User UUID as subject
                 .claim("authorities", userRoles)
-                .issuedAt(new Date(System.currentTimeMillis()))
-                .expiration(new Date(System.currentTimeMillis() + durationInMilliseconds))
+                .claim(JWTAuthorizationFilter.ISSUED_AT_MILLIS_CLAIM, now)
+                .issuedAt(new Date(now))
+                .expiration(new Date(now + durationInMilliseconds))
                 .signWith(authorizationConfiguration.getKey())
                 .compact();
 
