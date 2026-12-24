@@ -35,7 +35,8 @@ import java.util.regex.Pattern;
  * 
  * Security: Webhooks are authenticated via HMAC-SHA256 signature verification.
  * Each repository has its own unique webhook secret stored in the database.
- * Project members can set that secret, so the pull request itself is read from GitHub.
+ * Project members can set that secret, so the pull request itself, and who acted on it, are read
+ * from GitHub.
  */
 @Hidden
 @RestController
@@ -73,8 +74,8 @@ public class HookController extends BaseController {
      * 
      * Security: Verifies the X-Hub-Signature-256 header against the stored
      * webhook secret for the repository. Returns 401 if signature is invalid.
-     * The pull request data is then read from GitHub, and only the action and the sender are
-     * taken from the payload. Returns 502 or 409 if GitHub does not confirm the event.
+     * The pull request data is then read from GitHub, and only the action is taken from the
+     * payload. Returns 502 or 409 if GitHub does not confirm the event.
      */
     @PostMapping(path = "/github/pr")
     public ResponseEntity<WebhookResponse> handlePullRequest(
@@ -176,9 +177,9 @@ public class HookController extends BaseController {
                     "GitHub does not report this pull request as merged. Redeliver if it is."));
         }
 
-        String senderLogin = prEvent.sender != null ? prEvent.sender.login : null;
+        String actorLogin = confirmedActor(action, confirmed);
         
-        log.info("Processing PR #{} from {} - action: {} by {}", pr.number, repoFullName, action, senderLogin);
+        log.info("Processing PR #{} from {} - action: {} by {}", pr.number, repoFullName, action, actorLogin);
         
         // Always create/update the PR and record the change event first
         PullRequest pullRequest = pullRequestService.processWebhookEvent(
@@ -192,7 +193,7 @@ public class HookController extends BaseController {
                 repoFullName,
                 confirmed.authorLogin(),
                 action,
-                senderLogin,
+                actorLogin,
                 verifiedProjectIds
         );
         
@@ -215,7 +216,7 @@ public class HookController extends BaseController {
 
         for (String taskKey : taskKeys) {
             try {
-                pullRequestService.linkPullRequestToTask(taskKey.toLowerCase(), pullRequest, action, senderLogin, verifiedProjectIds);
+                pullRequestService.linkPullRequestToTask(taskKey.toLowerCase(), pullRequest, action, actorLogin, verifiedProjectIds);
                 linkedPRs.add(pullRequestMapper.toDTO(pullRequest));
                 log.info("Linked PR #{} to task {}", pr.number, taskKey);
             } catch (Exception e) {
@@ -232,6 +233,22 @@ public class HookController extends BaseController {
         response.errors = errors.isEmpty() ? null : errors;
         
         return ResponseEntity.ok(response);
+    }
+
+    /**
+     * Who did the action, according to GitHub. Its answer only tells who opened and who merged the
+     * pull request. The name in the payload can be forged, so for other actions nobody is named.
+     *
+     * @return The GitHub login, or null if GitHub does not tell
+     */
+    private static String confirmedActor(String action, GithubPullRequest confirmed) {
+        if ("opened".equals(action)) {
+            return confirmed.authorLogin();
+        }
+        if ("closed".equals(action) && confirmed.merged()) {
+            return confirmed.mergedByLogin();
+        }
+        return null;
     }
 
     /**
@@ -342,13 +359,12 @@ public class HookController extends BaseController {
         }
     }
 
-    // GitHub webhook payload DTOs. Pull request data must come from GitHub, not from here
+    // GitHub webhook payload DTOs. Pull request data and names must come from GitHub, not from here
     @JsonIgnoreProperties(ignoreUnknown = true)
     static class GithubPullRequestEvent {
         public String action;
         public Long number;
         public GithubPR pull_request;
-        public GithubUser sender;
         public GithubRepo repository;
     }
 
@@ -358,12 +374,6 @@ public class HookController extends BaseController {
         public Integer number;
         public String html_url;
         public Boolean merged;
-    }
-
-    @JsonIgnoreProperties(ignoreUnknown = true)
-    static class GithubUser {
-        public Long id;
-        public String login;
     }
 
     @JsonIgnoreProperties(ignoreUnknown = true)

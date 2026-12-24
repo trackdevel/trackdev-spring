@@ -44,12 +44,27 @@ class GithubPullRequestClientTest {
                 .andExpect(header("Authorization", "Bearer made-up-token"))
                 .andRespond(withSuccess("""
                         {"node_id":"n","html_url":"https://github.com/org/repo/pull/5","title":"t","body":null,
-                         "state":"closed","merged":true,"user":{"login":"author"},"additions":3}
+                         "state":"closed","merged":true,"user":{"login":"author"},"merged_by":{"login":"merger"},"additions":3}
                         """, MediaType.APPLICATION_JSON));
 
-        assertEquals(new GithubPullRequest("n", "https://github.com/org/repo/pull/5", "t", null, "closed", true, "author"),
+        assertEquals(new GithubPullRequest("n", "https://github.com/org/repo/pull/5", "t", null, "closed", true, "author",
+                        "merger"),
                 client.fetch(repo("https://github.com/org/repo"), 5).orElseThrow());
         github.verify();
+    }
+
+    @ParameterizedTest
+    @DisplayName("a merge without a name is still confirmed, and the name stays empty")
+    @ValueSource(strings = {"", ",\"merged_by\":null", ",\"merged_by\":{}"})
+    void unknownMerger_isNull(String mergedBy) {
+        github.expect(requestTo(API_URL)).andRespond(withSuccess(
+                "{\"html_url\":\"u\",\"state\":\"closed\",\"merged\":true,\"user\":{\"login\":\"author\"}" + mergedBy + "}",
+                MediaType.APPLICATION_JSON));
+
+        GithubPullRequest answer = client.fetch(repo("https://github.com/org/repo"), 5).orElseThrow();
+
+        assertTrue(answer.merged());
+        assertNull(answer.mergedByLogin());
     }
 
     @ParameterizedTest

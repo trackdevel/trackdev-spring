@@ -47,7 +47,7 @@ public class GithubPullRequestClient {
 
     /** A pull request as GitHub describes it. */
     public record GithubPullRequest(String nodeId, String htmlUrl, String title, String body,
-                                    String state, boolean merged, String authorLogin) {
+                                    String state, boolean merged, String authorLogin, String mergedByLogin) {
     }
 
     /**
@@ -99,6 +99,7 @@ public class GithubPullRequestClient {
                 json.path("body").textValue(),
                 json.path("state").textValue(),
                 json.path("merged").booleanValue(),
-                json.path("user").path("login").textValue()));
+                json.path("user").path("login").textValue(),
+                json.path("merged_by").path("login").textValue()));
     }
 }

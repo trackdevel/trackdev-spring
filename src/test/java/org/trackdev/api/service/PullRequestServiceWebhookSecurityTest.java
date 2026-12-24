@@ -4,6 +4,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -18,6 +20,9 @@ import org.trackdev.api.entity.TaskStatus;
 import org.trackdev.api.entity.TaskType;
 import org.trackdev.api.entity.User;
 import org.trackdev.api.entity.prchanges.PullRequestChange;
+import org.trackdev.api.entity.prchanges.PullRequestClosedChange;
+import org.trackdev.api.entity.prchanges.PullRequestMergedChange;
+import org.trackdev.api.entity.prchanges.PullRequestOpenedChange;
 import org.trackdev.api.repository.PullRequestRepository;
 import org.trackdev.api.repository.UserRepository;
 
@@ -145,7 +150,7 @@ class PullRequestServiceWebhookSecurityTest {
     }
 
     @Test
-    @DisplayName("sender and author resolve to project members only")
+    @DisplayName("actor and author resolve to project members only")
     void process_resolvesUsersAmongProjectMembers() {
         User member = user("member", "octocat");
         when(userRepository.findMembersOfProjects(Set.of(P1))).thenReturn(List.of(member));
@@ -157,13 +162,58 @@ class PullRequestServiceWebhookSecurityTest {
         PullRequest createdByOutsider = process("opened", false, "professor", Set.of(P1));
         assertNull(createdByOutsider.getAuthor());
 
-        ArgumentCaptor<PullRequestChange> changes = ArgumentCaptor.forClass(PullRequestChange.class);
-        verify(pullRequestChangeService, times(2)).save(changes.capture());
-        assertSame(member, changes.getAllValues().get(0).getAuthor());
-        assertNull(changes.getAllValues().get(1).getAuthor());
-        assertEquals("professor", changes.getAllValues().get(1).getGithubUser());
+        List<PullRequestChange> changes = savedChanges(2);
+        assertSame(member, changes.get(0).getAuthor());
+        assertNull(changes.get(1).getAuthor());
+        assertEquals("professor", changes.get(1).getGithubUser());
         verify(userRepository, never()).findByUsername(anyString());
         verify(userRepository, never()).findByGithubInfoIsNotNull();
+    }
+
+    @Test
+    @DisplayName("opened and merged are recorded once, so sending them again adds no entry with a name")
+    void repeatedOpenedOrMerged_isRecordedOnce() {
+        when(pullRequestChangeService.findByPullRequestOrderByChangedAtDesc(pr)).thenReturn(List.of(
+                new PullRequestMergedChange(null, pr, "merger", "merger"),
+                new PullRequestOpenedChange(null, pr, "author", "title", 5, "org/repo")));
+
+        process("opened", false, "author", Set.of(P1));
+        process("closed", true, "merger", Set.of(P1));
+
+        verify(pullRequestChangeService, never()).save(any());
+    }
+
+    @Test
+    @DisplayName("being opened or closed before does not hide the merge")
+    void firstMerge_isRecordedWithItsMerger() {
+        when(pullRequestChangeService.findByPullRequestOrderByChangedAtDesc(pr)).thenReturn(List.of(
+                new PullRequestClosedChange(null, pr, null, false, null),
+                new PullRequestOpenedChange(null, pr, "author", "title", 5, "org/repo")));
+
+        process("closed", true, "merger", Set.of(P1));
+
+        PullRequestMergedChange change = assertInstanceOf(PullRequestMergedChange.class, savedChanges(1).get(0));
+        assertEquals("merger", change.getMergedBy());
+        assertEquals("merger", change.getGithubUser());
+    }
+
+    @ParameterizedTest
+    @DisplayName("other events are recorded every time, without a name")
+    @ValueSource(strings = {"synchronize", "edited", "reopened", "closed"})
+    void otherEvents_areRecordedWithoutName(String action) {
+        process(action, false, null, Set.of(P1));
+        process(action, false, null, Set.of(P1));
+
+        for (PullRequestChange change : savedChanges(2)) {
+            assertNull(change.getAuthor());
+            assertNull(change.getGithubUser());
+        }
+    }
+
+    private List<PullRequestChange> savedChanges(int count) {
+        ArgumentCaptor<PullRequestChange> changes = ArgumentCaptor.forClass(PullRequestChange.class);
+        verify(pullRequestChangeService, times(count)).save(changes.capture());
+        return changes.getAllValues();
     }
 
     private PullRequest process(String action, boolean merged, String login, Set<Long> projectIds) {

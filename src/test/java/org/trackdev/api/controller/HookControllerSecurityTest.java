@@ -4,6 +4,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.http.HttpStatus;
@@ -28,6 +30,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.*;
 
 /**
@@ -70,7 +73,7 @@ class HookControllerSecurityTest {
                 any(), any(), any(), any(), eq(signers));
         verify(pullRequestService).unlinkRemovedTasks(PR_URL, Set.of("abc-1"), signers);
         verify(pullRequestService).linkPullRequestToTask(eq("abc-1"), any(PullRequest.class), eq("opened"),
-                eq("sender"), eq(signers));
+                eq("real-author"), eq(signers));
     }
 
     @Test
@@ -141,10 +144,42 @@ class HookControllerSecurityTest {
 
         Set<Long> signers = Set.of(2L);
         verify(pullRequestService).processWebhookEvent(PR_URL, "real-node", 5, "real title", "real-7", "closed", true,
-                "org/repo", "real-author", "edited", "sender", signers);
+                "org/repo", "real-author", "edited", null, signers);
         verify(pullRequestService).unlinkRemovedTasks(PR_URL, Set.of("real-7"), signers);
         verify(pullRequestService).linkPullRequestToTask(eq("real-7"), any(), any(), any(), eq(signers));
         verify(pullRequestService, never()).linkPullRequestToTask(eq("fake-9"), any(), any(), any(), any());
+    }
+
+    @ParameterizedTest(name = "{0}, merged {1}: {2}")
+    @DisplayName("the name comes from GitHub, or there is none; never from the payload's sender")
+    @CsvSource({
+            "opened, false, real-author", "opened, true, real-author",
+            "closed, true, real-merger", "closed, false, ",
+            "edited, false, ", "edited, true, ",
+            "synchronize, false, ", "synchronize, true, ",
+            "reopened, false, ", "reopened, true, "})
+    void actorComesFromGithub(String action, boolean merged, String actor) throws Exception {
+        when(githubPullRequestClient.fetch(any(), eq(5))).thenReturn(github(PR_URL, "abc-1", merged));
+
+        assertEquals(HttpStatus.OK, send(PR_URL, "secret-2", action, merged, "abc-1"));
+
+        Set<Long> signers = Set.of(2L);
+        verify(pullRequestService).processWebhookEvent(any(), any(), any(), any(), any(), any(), any(), any(),
+                eq("real-author"), eq(action), eq(actor), eq(signers));
+        verify(pullRequestService).linkPullRequestToTask(eq("abc-1"), any(PullRequest.class), eq(action),
+                eq(actor), eq(signers));
+    }
+
+    @Test
+    @DisplayName("a merge GitHub gives no name for stays without a name")
+    void mergeWithoutName_hasNoActor() throws Exception {
+        when(githubPullRequestClient.fetch(any(), eq(5))).thenReturn(Optional.of(new GithubPullRequest(
+                "real-node", PR_URL, "real title", "abc-1", "closed", true, "real-author", null)));
+
+        assertEquals(HttpStatus.OK, send(PR_URL, "secret-2", "closed", true, "abc-1"));
+
+        verify(pullRequestService).processWebhookEvent(any(), any(), any(), any(), any(), any(), any(), any(),
+                any(), eq("closed"), isNull(), any());
     }
 
     @Test
@@ -162,7 +197,7 @@ class HookControllerSecurityTest {
 
     private static Optional<GithubPullRequest> github(String htmlUrl, String body, boolean merged) {
         return Optional.of(new GithubPullRequest("real-node", htmlUrl, "real title", body,
-                merged ? "closed" : "open", merged, "real-author"));
+                merged ? "closed" : "open", merged, "real-author", merged ? "real-merger" : null));
     }
 
     private HttpStatus send(String prUrl, String secret) throws Exception {
@@ -171,7 +206,7 @@ class HookControllerSecurityTest {
 
     private HttpStatus send(String prUrl, String secret, String action, boolean merged, String body) throws Exception {
         String payload = """
-                {"action":"%s","repository":{"full_name":"org/repo"},"sender":{"login":"sender"},
+                {"action":"%s","repository":{"full_name":"org/repo"},"sender":{"login":"teammate"},
                  "pull_request":{"number":5,"node_id":"fake-node","html_url":"%s","title":"fake title","body":"%s",
                   "state":"%s","merged":%s,"user":{"login":"fake-author"}}}
                 """.formatted(action, prUrl, body, merged ? "closed" : "open", merged);
